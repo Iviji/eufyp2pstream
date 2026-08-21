@@ -14,6 +14,25 @@ Copy this directory to `/addons/eufyp2pstream` on your Home Assistant host and [
 
 Open the [Addon's WebUI](https://my.home-assistant.io/redirect/supervisor_ingress/?addon=local_eufyp2pstream) and enjoy a camera stream with audio via WEBRTC.
 
+## Low-latency prewarming
+
+This fork can start the Eufy P2P stream as soon as an authenticated `motion detected`,
+`person detected`, or `rings` event arrives from eufy-security-ws. Prewarming is
+only allowed while the configured Home Assistant entity is available and active.
+
+Options:
+
+- `device_serial`: selects one doorbell explicitly. When left empty, automatic
+  selection is only allowed if eufy-security-ws exposes exactly one device.
+- `prewarm`: enables event-driven prewarming.
+- `prewarm_entity`: Home Assistant entity used as a safety gate, for example the
+  Android TV media player that will display the stream.
+- `prewarm_timeout_seconds`: stops an unused prewarm automatically.
+
+The stream also stops after the final video client disconnects. Cached IDR data is
+cleared between sessions so a reconnect cannot receive a frame from an older event.
+`[TIMING]` log entries expose each startup stage for reproducible cold-start tests.
+
 ## Setting up a camera in go2RTC
 
 Go to the go2RTC Webui and select `Config`. Enter a new configuration for the Eufy camera:

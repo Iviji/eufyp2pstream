@@ -15,6 +15,7 @@ from typing import Any, Optional, Tuple
 
 RECV_CHUNK_SIZE = 8192  # Increased for better throughput
 SOCKET_BUFFER_SIZE = 262144  # 256KB buffer for faster data transfer
+PREWARM_EVENTS = frozenset(("motion detected", "person detected", "rings"))
 
 video_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 audio_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -115,10 +116,10 @@ class ClientAcceptThread(threading.Thread):
         
         # Debounce the stop command - go2rtc/ffmpeg may probe and reconnect; avoid thrash
         current_time = time.time()
-        if my_threads_before > 0 and len(self.my_threads) == 0:
-            if self.last_cleanup_time == 0:
+        if len(self.my_threads) == 0:
+            if my_threads_before > 0 and self.last_cleanup_time == 0:
                 self.last_cleanup_time = current_time
-            elif current_time - self.last_cleanup_time >= 15.0:
+            elif self.last_cleanup_time > 0 and current_time - self.last_cleanup_time >= 15.0:
                 if self.name == "BackChannel":
                     print("All clients died (BackChannel): ", self.name)
                     sys.stdout.flush()
@@ -174,6 +175,7 @@ class ClientAcceptThread(threading.Thread):
                     thread = ClientSendThread(client_sock, run_event, self.name, self.connector, self.serialno)
                     self.queues.append(thread.queue)
                     if self.name == "Video":
+                        self.connector.note_video_client_connected()
                         thread.skip_non_idr = True
                         # Re-enable accept thread's flag so we can detect IDR for this new thread
                         self.skip_non_idr = True
@@ -363,7 +365,7 @@ class ClientRecvThread(threading.Thread):
         sys.stdout.flush()
 
 class Connector:
-    def __init__(self, run_event):
+    def __init__(self, run_event, configured_serial="", prewarm_enabled=True, prewarm_timeout_seconds=8, prewarm_entity=""):
         video_sock.bind(("0.0.0.0", 63336))
         video_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         video_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -389,15 +391,24 @@ class Connector:
         self.ws = None
         self.run_event = run_event
         self.serialno = ""
+        self.configured_serial = configured_serial.strip()
+        self.prewarm_enabled = prewarm_enabled
+        self.prewarm_timeout_seconds = prewarm_timeout_seconds
+        self.prewarm_entity = prewarm_entity.strip()
         self.loop = None
         self.ws_closed_event: Optional[asyncio.Event] = None
         self.livestream_active = False
+        self.livestream_start_pending = False
         self.talkback_active = False
         # IMPORTANT: create asyncio primitives only once we have a running loop (Py3.9 safety)
         self.livestream_lock: Optional[asyncio.Lock] = None
         self.talkback_lock: Optional[asyncio.Lock] = None
         self.last_livestream_start = 0
         self.last_talkback_start = 0
+        self.prewarm_stop_task: Optional[asyncio.Task] = None
+        self.stream_request_monotonic: Optional[float] = None
+        self.first_video_monotonic: Optional[float] = None
+        self.first_idr_monotonic: Optional[float] = None
 
         # Codec/cache for improving first-frame decode on new TCP clients
         self.video_codec: Optional[str] = None
@@ -422,6 +433,37 @@ class Connector:
         self.event_stats_audio_count = 0
         self.event_stats_start_time = time.time()
         self.stats_reporter_task: Optional[asyncio.Task] = None
+
+    @staticmethod
+    def select_device_serial(devices: list[Any], configured_serial: str) -> Optional[str]:
+        serials: list[str] = []
+        for dev in devices:
+            if isinstance(dev, str):
+                serials.append(dev)
+            elif isinstance(dev, dict) and isinstance(dev.get("serialNumber"), str):
+                serials.append(dev["serialNumber"])
+        if configured_serial:
+            return configured_serial if configured_serial in serials else None
+        return serials[0] if len(serials) == 1 else None
+
+    @staticmethod
+    def is_prewarm_event(message: dict[str, Any], selected_serial: str) -> bool:
+        return (
+            message.get("event") in PREWARM_EVENTS
+            and message.get("serialNumber") == selected_serial
+            and message.get("state") is True
+        )
+
+    def timing(self, stage: str) -> None:
+        now = time.monotonic()
+        since_request = None if self.stream_request_monotonic is None else (now - self.stream_request_monotonic) * 1000
+        suffix = "" if since_request is None else f" since_request_ms={since_request:.1f}"
+        print(f"[TIMING] stage={stage} monotonic_ms={now * 1000:.1f}{suffix}")
+        sys.stdout.flush()
+
+    def clear_stale_video_frame(self) -> None:
+        self._last_idr = None
+        self._video_parse_buffer.clear()
 
     def stop(self):
         try:
@@ -468,6 +510,73 @@ class Connector:
     def schedule_start_livestream(self):
         if self.loop and not self.loop.is_closed() and not self.run_event.is_set():
             asyncio.run_coroutine_threadsafe(self._start_livestream(), self.loop)
+
+    def note_video_client_connected(self) -> None:
+        if self.stream_request_monotonic is None:
+            self.stream_request_monotonic = time.monotonic()
+        self.timing("video_client_connected")
+        if self.loop and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self._cancel_prewarm_timeout)
+
+    def _cancel_prewarm_timeout(self) -> None:
+        if self.prewarm_stop_task and not self.prewarm_stop_task.done():
+            self.prewarm_stop_task.cancel()
+        self.prewarm_stop_task = None
+
+    def schedule_prewarm(self) -> None:
+        if not self.prewarm_enabled:
+            return
+        self.stream_request_monotonic = time.monotonic()
+        self.first_video_monotonic = None
+        self.first_idr_monotonic = None
+        self.timing("prewarm_event")
+        self.schedule_start_livestream()
+        self._cancel_prewarm_timeout()
+        self.prewarm_stop_task = asyncio.create_task(self._stop_unused_prewarm())
+
+    async def prewarm_allowed(self) -> bool:
+        if not self.prewarm_entity:
+            print("[PREWARM] Skipped: no Home Assistant gate entity configured")
+            sys.stdout.flush()
+            return False
+        token = os.environ.get("SUPERVISOR_TOKEN")
+        if not token:
+            print("[PREWARM] Skipped: Home Assistant API token unavailable")
+            sys.stdout.flush()
+            return False
+        url = f"http://supervisor/core/api/states/{self.prewarm_entity}"
+        try:
+            timeout = aiohttp.ClientTimeout(total=1)
+            headers = {"Authorization": f"Bearer {token}"}
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(url) as response:
+                    if response.status != 200:
+                        return False
+                    state = (await response.json()).get("state")
+            return state not in ("off", "unavailable", "unknown", None)
+        except Exception as exc:
+            print(f"[PREWARM] Skipped: Home Assistant state check failed ({type(exc).__name__})")
+            sys.stdout.flush()
+            return False
+
+    async def maybe_prewarm(self, message: dict[str, Any]) -> None:
+        if not self.is_prewarm_event(message, self.serialno):
+            return
+        if await self.prewarm_allowed():
+            self.schedule_prewarm()
+        else:
+            print("[PREWARM] Skipped by Home Assistant entity gate")
+            sys.stdout.flush()
+
+    async def _stop_unused_prewarm(self) -> None:
+        try:
+            await asyncio.sleep(self.prewarm_timeout_seconds)
+            has_video_clients = hasattr(self, "video_thread") and self.video_thread and len(self.video_thread.queues) > 0
+            if not has_video_clients:
+                self.timing("prewarm_timeout")
+                await self._stop_livestream()
+        except asyncio.CancelledError:
+            pass
 
     def schedule_stop_livestream(self):
         if self.loop and not self.loop.is_closed() and not self.run_event.is_set():
@@ -663,16 +772,21 @@ class Connector:
         async with self.livestream_lock:
             current_time = time.time()
             # Debounce - don't start if we recently started
-            if self.livestream_active or (current_time - self.last_livestream_start) < 2.0:  # Reduced from 3s to 2s
-                print(f"[LIVESTREAM] Start debounced (active={self.livestream_active})")
+            if self.livestream_active or self.livestream_start_pending or (current_time - self.last_livestream_start) < 2.0:
+                print(f"[LIVESTREAM] Start debounced (active={self.livestream_active}, pending={self.livestream_start_pending})")
                 sys.stdout.flush()
                 return
-            
-            self.livestream_active = True
+
+            if self.stream_request_monotonic is None:
+                self.stream_request_monotonic = time.monotonic()
+            self.first_video_monotonic = None
+            self.first_idr_monotonic = None
+            self.livestream_start_pending = True
             self.last_livestream_start = current_time
             msg = START_P2P_LIVESTREAM_MESSAGE.copy()
             msg["serialNumber"] = self.serialno
             try:
+                self.timing("start_command_send")
                 print(f"[LIVESTREAM] Sending START command for {self.serialno}")
                 sys.stdout.flush()
                 await self.ws.send_message(json.dumps(msg))
@@ -681,6 +795,7 @@ class Connector:
             except Exception as e:
                 print(f"[LIVESTREAM] Error starting livestream: {e}")
                 sys.stdout.flush()
+                self.livestream_start_pending = False
                 self.livestream_active = False
 
     async def _stop_livestream(self):
@@ -692,15 +807,18 @@ class Connector:
         assert self.livestream_lock is not None
 
         async with self.livestream_lock:
-            if not self.livestream_active:
+            if not self.livestream_active and not self.livestream_start_pending:
                 print(f"[LIVESTREAM] Stop skipped (not active)")
                 sys.stdout.flush()
                 return
             
             self.livestream_active = False
+            self.livestream_start_pending = False
+            self.clear_stale_video_frame()
             msg = STOP_P2P_LIVESTREAM_MESSAGE.copy()
             msg["serialNumber"] = self.serialno
             try:
+                self.timing("stop_command_send")
                 print(f"[LIVESTREAM] Sending STOP command for {self.serialno}")
                 sys.stdout.flush()
                 await self.ws.send_message(json.dumps(msg))
@@ -811,6 +929,8 @@ class Connector:
         assert self.talkback_lock is not None
         async with self.livestream_lock:
             self.livestream_active = False
+            self.livestream_start_pending = False
+            self.clear_stale_video_frame()
         async with self.talkback_lock:
             self.talkback_active = False
         try:
@@ -940,11 +1060,17 @@ class Connector:
                 states = message_result["state"]
                 # `devices` can be an array of strings (serial numbers) or full device objects
                 devices = states.get("devices") or []
-                for dev in devices:
-                    if isinstance(dev, str):
-                        self.serialno = dev
-                    elif isinstance(dev, dict) and "serialNumber" in dev:
-                        self.serialno = dev["serialNumber"]
+                selected = self.select_device_serial(devices, self.configured_serial)
+                if selected is None:
+                    print(
+                        "[DEVICE] No unambiguous device selected. "
+                        "Set device_serial when eufy-security-ws exposes multiple devices."
+                    )
+                    sys.stdout.flush()
+                    return
+                self.serialno = selected
+                print(f"[DEVICE] Selected configured device={bool(self.configured_serial)}")
+                sys.stdout.flush()
 
                 # Create the TCP accept threads once. On websocket reconnect, just refresh serialno.
                 if not hasattr(self, "video_thread") or not self.video_thread.is_alive():
@@ -969,17 +1095,20 @@ class Connector:
             
             # Update state based on responses
             if message_id == "start_livestream":
-                if payload.get("success"):
-                    self._ensure_async_primitives()
-                    assert self.livestream_lock is not None
-                    async with self.livestream_lock:
-                        self.livestream_active = True
+                self._ensure_async_primitives()
+                assert self.livestream_lock is not None
+                async with self.livestream_lock:
+                    self.livestream_start_pending = False
+                    self.livestream_active = bool(payload.get("success"))
+                self.timing("start_command_result_ok" if payload.get("success") else "start_command_result_failed")
             elif message_id == "stop_livestream":
                 if payload.get("success"):
                     self._ensure_async_primitives()
                     assert self.livestream_lock is not None
                     async with self.livestream_lock:
                         self.livestream_active = False
+                        self.livestream_start_pending = False
+                        self.clear_stale_video_frame()
             elif message_id == "start_talkback":
                 if payload.get("success"):
                     self._ensure_async_primitives()
@@ -1008,6 +1137,14 @@ class Connector:
         if message_type == "event":
             message = payload[message_type]
             event_type = message["event"]
+
+            await self.maybe_prewarm(message)
+
+            if event_type == "livestream stopped":
+                self.livestream_active = False
+                self.livestream_start_pending = False
+                self.clear_stale_video_frame()
+                self.timing("livestream_stopped_event")
             
             # Count streaming events but don't log each one to reduce spam
             if event_type == "livestream video data":
@@ -1052,6 +1189,9 @@ class Connector:
                             pass
             
             if message["event"] == "livestream video data":
+                if self.first_video_monotonic is None:
+                    self.first_video_monotonic = time.monotonic()
+                    self.timing("first_video_data")
                 # Signal that video data is flowing - ready to accept connections
                 if not self.video_thread.ready_to_accept.is_set():
                     self.video_thread.ready_to_accept.set()
@@ -1070,6 +1210,9 @@ class Connector:
                         self._update_video_codec_cache(chunk, codec)
                         is_idr = self._is_idr_frame(chunk)
                         if is_idr:
+                            if self.first_idr_monotonic is None:
+                                self.first_idr_monotonic = time.monotonic()
+                                self.timing("first_idr")
                             # Check if any thread is still waiting for an IDR
                             any_waiting = any(thread.skip_non_idr for thread in self.video_thread.my_threads)
                             if any_waiting:
@@ -1115,6 +1258,8 @@ class Connector:
                 assert self.livestream_lock is not None
                 async with self.livestream_lock:
                     self.livestream_active = False
+                    self.livestream_start_pending = False
+                    self.clear_stale_video_frame()
                     # Reset ready flags so threads wait for new data
                     try:
                         if hasattr(self, "video_thread") and self.video_thread:
@@ -1139,7 +1284,11 @@ class Connector:
                     sys.stdout.flush()
 
 # Websocket connector
-c = Connector(run_event)
+configured_serial = sys.argv[2] if __name__ == "__main__" and len(sys.argv) > 2 else ""
+prewarm_enabled = (sys.argv[3].lower() == "true") if __name__ == "__main__" and len(sys.argv) > 3 else True
+prewarm_timeout_seconds = int(sys.argv[4]) if __name__ == "__main__" and len(sys.argv) > 4 else 8
+prewarm_entity = sys.argv[5] if __name__ == "__main__" and len(sys.argv) > 5 else ""
+c = Connector(run_event, configured_serial, prewarm_enabled, prewarm_timeout_seconds, prewarm_entity)
 
 async def init_websocket() -> None:
     if len(sys.argv) < 2:

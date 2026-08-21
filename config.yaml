@@ -5,15 +5,24 @@ url: http://192.168.178.252:8123/local_eufyp2pstream
 arch: [amd64, aarch64, i386, armv7]
 
 # https://developers.home-assistant.io/docs/add-ons/configuration
-version: 0.2.1-beta
+version: 0.3.0-iviji.2
 slug: eufyp2pstream
 init: false
 startup: application
 panel_icon: mdi:camera-wireless
 map: [config, media]
 host_network: false
+homeassistant_api: true
 options:
   eufy_security_ws_port: 3000
+  device_serial: ""
+  prewarm: true
+  prewarm_timeout_seconds: 8
+  prewarm_entity: "media_player.formuler_z11_pro_max"
 schema:
   eufy_security_ws_port: port
+  device_serial: str
+  prewarm: bool
+  prewarm_timeout_seconds: int(1,30)
+  prewarm_entity: str
 ports: { "63336/tcp": 63336, "63337/tcp": 63337, "63338/tcp": 63338 }
